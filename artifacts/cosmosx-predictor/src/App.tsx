@@ -1,12 +1,23 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import "./index.css";
 
+/* ─── Types ─────────────────────────────────────────────── */
 interface CrashEntry {
   id: string;
   multiplier: number;
   crashTime: string;
   crashSeconds: number;
-  addedAt: number;
+}
+
+interface PredictionRecord {
+  id: string;
+  betTime: string;
+  betSeconds: number;
+  targetMult: number;
+  status: "pending" | "won" | "lost";
+  correction: number;
+  timestamp: number;
+  crashRef?: string; // crash time that triggered this prediction
 }
 
 interface FeedbackEntry {
@@ -15,20 +26,21 @@ interface FeedbackEntry {
   target: number;
   actual: number;
   success: boolean;
-  correction: number; // seconds added to buffer
+  correction: number;
   timestamp: number;
+  source: "manual" | "button";
 }
 
 interface Calibration {
-  entryBuffer: number;        // extra seconds to bet before target
-  kFactor: number;            // growth rate constant (seconds per e-fold)
-  cooldown: number;           // seconds after crash before round starts
-  adjustments: number;        // total number of adjustments made
-  successRate: number;        // % of bets that hit target
-  avgCorrection: number;      // average correction applied
+  entryBuffer: number;
+  kFactor: number;
+  cooldown: number;
+  adjustments: number;
+  successRate: number;
+  avgCorrection: number;
 }
 
-interface Prediction {
+interface LivePrediction {
   betTime: string;
   betSeconds: number;
   nextRoundStart: string;
@@ -39,7 +51,8 @@ interface Prediction {
   targetMultiplier: number;
 }
 
-const DEFAULT_CALIBRATION: Calibration = {
+/* ─── Constants ─────────────────────────────────────────── */
+const DEFAULT_CAL: Calibration = {
   entryBuffer: 8,
   kFactor: 85,
   cooldown: 63,
@@ -48,15 +61,16 @@ const DEFAULT_CALIBRATION: Calibration = {
   avgCorrection: 0,
 };
 
-function timeToSeconds(time: string): number {
-  const parts = time.split(":").map(Number);
-  if (parts.length !== 3 || parts.some(isNaN)) return -1;
-  const [h, m, s] = parts;
+/* ─── Utils ─────────────────────────────────────────────── */
+function timeToSec(t: string): number {
+  const p = t.split(":").map(Number);
+  if (p.length !== 3 || p.some(isNaN)) return -1;
+  const [h, m, s] = p;
   if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return -1;
   return h * 3600 + m * 60 + s;
 }
 
-function secondsToTime(total: number): string {
+function secToTime(total: number): string {
   const w = ((total % 86400) + 86400) % 86400;
   const h = Math.floor(w / 3600);
   const m = Math.floor((w % 3600) / 60);
@@ -64,540 +78,446 @@ function secondsToTime(total: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function formatCountdown(diff: number): string {
+function fmtCountdown(diff: number): string {
   if (diff <= 0) return "00:00";
-  const m = Math.floor(diff / 60);
-  const s = Math.floor(diff % 60);
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${String(Math.floor(diff / 60)).padStart(2, "0")}:${String(Math.floor(diff % 60)).padStart(2, "0")}`;
 }
 
-function nowSeconds(): number {
+function nowSec(): number {
   const n = new Date();
   return n.getHours() * 3600 + n.getMinutes() * 60 + n.getSeconds();
 }
 
-function getMultiplierBadgeClass(mult: number): string {
-  if (mult >= 10) return "badge badge-purple";
-  if (mult >= 5) return "badge badge-green";
-  if (mult >= 3) return "badge badge-orange";
+function multBadge(m: number) {
+  if (m >= 10) return "badge badge-purple";
+  if (m >= 5)  return "badge badge-green";
+  if (m >= 3)  return "badge badge-orange";
   return "badge badge-red";
 }
 
-function computePrediction(
-  entries: CrashEntry[],
-  targetMult: number,
-  cal: Calibration
-): Prediction | null {
-  if (entries.length === 0) return null;
+function fmtTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
 
+/* ─── Prediction engine ─────────────────────────────────── */
+function computePred(entries: CrashEntry[], target: number, cal: Calibration): LivePrediction | null {
+  if (entries.length === 0) return null;
   const sorted = [...entries].sort((a, b) => a.crashSeconds - b.crashSeconds);
   const latest = sorted[sorted.length - 1];
 
   let avgCooldown = cal.cooldown;
-
   if (entries.length >= 2) {
     const intervals: number[] = [];
     for (let i = 1; i < sorted.length; i++) {
-      const diff = sorted[i].crashSeconds - sorted[i - 1].crashSeconds;
-      if (diff > 5 && diff < 1200) intervals.push(diff);
+      const d = sorted[i].crashSeconds - sorted[i - 1].crashSeconds;
+      if (d > 5 && d < 1200) intervals.push(d);
     }
     if (intervals.length > 0) {
-      const avgInterval = intervals.reduce((a, b) => a + b, 0) / intervals.length;
-      const prevFlyTimes = sorted.slice(0, -1).map(e => Math.log(e.multiplier) * cal.kFactor);
-      const avgFlyTime = prevFlyTimes.reduce((a, b) => a + b, 0) / prevFlyTimes.length;
-      avgCooldown = Math.max(5, avgInterval - avgFlyTime);
+      const avg = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+      const flyAvg = sorted.slice(0, -1).map(e => Math.log(e.multiplier) * cal.kFactor).reduce((a, b) => a + b, 0) / (sorted.length - 1);
+      avgCooldown = Math.max(5, avg - flyAvg);
     }
   }
 
-  const nextRoundStartSeconds = latest.crashSeconds + avgCooldown;
-  const timeToTarget = Math.log(targetMult) * cal.kFactor;
-  const betSeconds = nextRoundStartSeconds + timeToTarget - cal.entryBuffer;
+  const nextStart = latest.crashSeconds + avgCooldown;
+  const toTarget = Math.log(target) * cal.kFactor;
+  const betSec = nextStart + toTarget - cal.entryBuffer;
 
-  let confidence = 42;
-  if (entries.length >= 2) confidence += 13;
-  if (entries.length >= 3) confidence += 8;
-  if (entries.length >= 5) confidence += 8;
-  if (entries.length >= 8) confidence += 7;
-  if (cal.adjustments >= 3) confidence += 8;
-  if (cal.adjustments >= 6) confidence += 6;
-  confidence = Math.min(confidence, 94);
+  let conf = 42;
+  if (entries.length >= 2) conf += 13;
+  if (entries.length >= 3) conf += 8;
+  if (entries.length >= 5) conf += 8;
+  if (entries.length >= 8) conf += 5;
+  if (cal.adjustments >= 3) conf += 8;
+  if (cal.adjustments >= 6) conf += 6;
+  conf = Math.min(conf, 94);
 
   const method =
-    cal.adjustments >= 5
-      ? `Modèle auto-calibré (${cal.adjustments} corrections)`
-      : entries.length >= 5
-      ? "Analyse multi-cycles"
-      : entries.length >= 2
-      ? "Estimation double cycle"
-      : "Modèle théorique";
+    cal.adjustments >= 5 ? `Auto-calibré (${cal.adjustments} corrections)` :
+    entries.length >= 5  ? "Analyse multi-cycles" :
+    entries.length >= 2  ? "Double cycle" :
+    "Modèle théorique";
 
   return {
-    betTime: secondsToTime(betSeconds),
-    betSeconds,
-    nextRoundStart: secondsToTime(nextRoundStartSeconds),
-    confidence,
+    betTime: secToTime(betSec),
+    betSeconds: betSec,
+    nextRoundStart: secToTime(nextStart),
+    confidence: conf,
     method,
     avgCooldown: Math.round(avgCooldown),
-    timeToTarget: Math.round(timeToTarget),
-    targetMultiplier: targetMult,
+    timeToTarget: Math.round(toTarget),
+    targetMultiplier: target,
   };
 }
 
-// Auto-correction engine
+/* ─── Auto-correction engine ────────────────────────────── */
 function applyCorrection(
   cal: Calibration,
-  actualResult: number,
-  targetMult: number,
-  feedbacks: FeedbackEntry[]
+  actual: number,
+  target: number,
+  fbs: FeedbackEntry[]
 ): { newCal: Calibration; correction: number; success: boolean } {
-  const success = actualResult >= targetMult;
-  const LEARNING_RATE = 0.35;
+  const success = actual >= target;
+  const LR = 0.35;
+  let buf = cal.entryBuffer;
+  let kf  = cal.kFactor;
+  let cd  = cal.cooldown;
   let correction = 0;
 
-  let newBuffer = cal.entryBuffer;
-  let newKFactor = cal.kFactor;
-  let newCooldown = cal.cooldown;
-
   if (!success) {
-    // Crash came before target multiplier
-    // How far from target: fraction = ln(actual)/ln(target) — how "complete" the round was
-    const fraction = actualResult > 1 ? Math.log(actualResult) / Math.log(targetMult) : 0;
-
-    if (fraction < 0.3) {
-      // Crashed very early — round is likely shorter than predicted
-      // Reduce K factor (multiplier grows faster → crash sooner)
-      newKFactor = cal.kFactor * (1 - LEARNING_RATE * 0.15);
-      // Also reduce cooldown (we may be entering too late into a new short round)
-      newCooldown = Math.max(10, cal.cooldown * (1 - LEARNING_RATE * 0.05));
-      // Add extra entry buffer (bet earlier)
-      correction = Math.round((1 - fraction) * 12);
-      newBuffer = cal.entryBuffer + correction;
-    } else if (fraction < 0.7) {
-      // Crashed at about halfway to target — timing moderate offset
-      // Add entry buffer proportional to the gap
-      correction = Math.round((1 - fraction) * 8);
-      newBuffer = cal.entryBuffer + correction;
-      newKFactor = cal.kFactor * (1 - LEARNING_RATE * 0.05);
+    const frac = actual > 1 ? Math.log(actual) / Math.log(target) : 0;
+    if (frac < 0.3) {
+      kf  = kf  * (1 - LR * 0.15);
+      cd  = Math.max(10, cd * (1 - LR * 0.05));
+      correction = Math.round((1 - frac) * 12);
+    } else if (frac < 0.7) {
+      correction = Math.round((1 - frac) * 8);
+      kf = kf * (1 - LR * 0.05);
     } else {
-      // Crashed close to target — minor timing tweak
-      correction = Math.round((1 - fraction) * 5);
-      newBuffer = cal.entryBuffer + correction;
+      correction = Math.round((1 - frac) * 5);
     }
-
-    // Cap buffer to reasonable range
-    newBuffer = Math.min(newBuffer, 90);
+    buf = Math.min(buf + correction, 90);
   } else {
-    // Success — slightly reduce buffer to stay precise (avoid over-early entry)
-    correction = 0;
-    newBuffer = Math.max(5, cal.entryBuffer - 1.5);
+    buf = Math.max(5, buf - 1.5);
   }
 
-  // Recalculate success rate
-  const total = feedbacks.length + 1;
-  const successes = feedbacks.filter(f => f.success).length + (success ? 1 : 0);
-  const successRate = Math.round((successes / total) * 100);
-
-  // Average correction (only from failed attempts)
-  const failures = feedbacks.filter(f => !f.success);
-  const corrections = failures.map(f => f.correction);
-  if (!success && correction > 0) corrections.push(correction);
-  const avgCorrection = corrections.length > 0
-    ? Math.round(corrections.reduce((a, b) => a + b, 0) / corrections.length)
-    : 0;
+  const total     = fbs.length + 1;
+  const wins      = fbs.filter(f => f.success).length + (success ? 1 : 0);
+  const succRate  = Math.round((wins / total) * 100);
+  const failCorrs = [...fbs.filter(f => !f.success).map(f => f.correction), ...(!success && correction > 0 ? [correction] : [])];
+  const avgCorr   = failCorrs.length ? Math.round(failCorrs.reduce((a, b) => a + b, 0) / failCorrs.length) : 0;
 
   return {
     newCal: {
-      entryBuffer: Math.round(newBuffer * 10) / 10,
-      kFactor: Math.round(newKFactor * 100) / 100,
-      cooldown: Math.round(newCooldown * 10) / 10,
+      entryBuffer: Math.round(buf * 10) / 10,
+      kFactor: Math.round(kf * 100) / 100,
+      cooldown: Math.round(cd * 10) / 10,
       adjustments: cal.adjustments + 1,
-      successRate,
-      avgCorrection,
+      successRate: succRate,
+      avgCorrection: avgCorr,
     },
     correction,
     success,
   };
 }
 
+/* ─── Component ─────────────────────────────────────────── */
 export default function App() {
-  const [entries, setEntries] = useState<CrashEntry[]>([]);
-  const [feedbacks, setFeedbacks] = useState<FeedbackEntry[]>([]);
-  const [calibration, setCalibration] = useState<Calibration>(DEFAULT_CALIBRATION);
+  const [entries,    setEntries]    = useState<CrashEntry[]>([]);
+  const [predHistory, setPredHistory] = useState<PredictionRecord[]>([]);
+  const [feedbacks,  setFeedbacks]  = useState<FeedbackEntry[]>([]);
+  const [cal,        setCal]        = useState<Calibration>(DEFAULT_CAL);
 
-  const [multInput, setMultInput] = useState("");
-  const [timeInput, setTimeInput] = useState("");
-  const [targetMult, setTargetMult] = useState(3);
-  const [actualInput, setActualInput] = useState("");
-  const [actualError, setActualError] = useState("");
+  const [multIn,   setMultIn]   = useState("");
+  const [timeIn,   setTimeIn]   = useState("");
+  const [targetM,  setTargetM]  = useState(3);
+  const [actualIn, setActualIn] = useState("");
+  const [actualErr,setActualErr]= useState("");
+  const [addErr,   setAddErr]   = useState("");
 
-  const [prediction, setPrediction] = useState<Prediction | null>(null);
-  const [addError, setAddError] = useState("");
-  const [countdown, setCountdown] = useState<string | null>(null);
-  const [currentTime, setCurrentTime] = useState(secondsToTime(nowSeconds()));
-  const [lastAddedId, setLastAddedId] = useState<string | null>(null);
-  const [lastFeedback, setLastFeedback] = useState<FeedbackEntry | null>(null);
-  const [showCalHistory, setShowCalHistory] = useState(false);
+  const [livePred, setLivePred] = useState<LivePrediction | null>(null);
+  const [countdown, setCd]      = useState<string | null>(null);
+  const [nowTime,   setNowTime] = useState(secToTime(nowSec()));
+  const [lastFb,    setLastFb]  = useState<{ success: boolean; msg: string } | null>(null);
+  const [lastAddId, setLastAddId] = useState<string | null>(null);
 
   const multRef = useRef<HTMLInputElement>(null);
 
+  /* clock */
   useEffect(() => {
-    const i = setInterval(() => setCurrentTime(secondsToTime(nowSeconds())), 1000);
+    const i = setInterval(() => setNowTime(secToTime(nowSec())), 1000);
     return () => clearInterval(i);
   }, []);
 
+  /* countdown */
   useEffect(() => {
-    if (!prediction) { setCountdown(null); return; }
-    const update = () => {
-      const diff = prediction.betSeconds - nowSeconds();
-      if (diff < -30) setCountdown("Passé");
-      else if (diff <= 0) setCountdown("NOW");
-      else setCountdown(formatCountdown(diff));
+    if (!livePred) { setCd(null); return; }
+    const upd = () => {
+      const diff = livePred.betSeconds - nowSec();
+      if (diff < -30) setCd("past");
+      else if (diff <= 0) setCd("now");
+      else setCd(fmtCountdown(diff));
     };
-    update();
-    const i = setInterval(update, 1000);
+    upd();
+    const i = setInterval(upd, 1000);
     return () => clearInterval(i);
-  }, [prediction]);
+  }, [livePred]);
 
-  const recalc = useCallback((ents: CrashEntry[], tMult: number, cal: Calibration) => {
-    setPrediction(computePrediction(ents, tMult, cal));
+  const recalc = useCallback((ents: CrashEntry[], tgt: number, c: Calibration) => {
+    setLivePred(computePred(ents, tgt, c));
   }, []);
 
+  /* toast helper */
+  const showToast = (success: boolean, msg: string) => {
+    setLastFb({ success, msg });
+    setTimeout(() => setLastFb(null), 4000);
+  };
+
+  /* Add crash → generates a prediction record */
   const handleAddCrash = () => {
-    setAddError("");
-    const mult = parseFloat(multInput.replace(",", "."));
-    if (isNaN(mult) || mult < 1.01) { setAddError("Multiplicateur invalide (min 1.01)"); return; }
-    const secs = timeToSeconds(timeInput.trim());
-    if (secs < 0) { setAddError("Format invalide — utilisez HH:MM:SS"); return; }
+    setAddErr("");
+    const mult = parseFloat(multIn.replace(",", "."));
+    if (isNaN(mult) || mult < 1.01) { setAddErr("Multiplicateur invalide (min 1.01)"); return; }
+    const secs = timeToSec(timeIn.trim());
+    if (secs < 0) { setAddErr("Format invalide — HH:MM:SS requis"); return; }
 
-    const entry: CrashEntry = {
-      id: crypto.randomUUID(),
-      multiplier: mult,
-      crashTime: timeInput.trim(),
-      crashSeconds: secs,
-      addedAt: Date.now(),
-    };
-    const updated = [...entries, entry];
-    setEntries(updated);
-    setLastAddedId(entry.id);
-    recalc(updated, targetMult, calibration);
-    setMultInput("");
-    setTimeInput("");
-    setTimeout(() => setLastAddedId(null), 2000);
+    const entry: CrashEntry = { id: crypto.randomUUID(), multiplier: mult, crashTime: timeIn.trim(), crashSeconds: secs };
+    const updEntries = [...entries, entry];
+    setEntries(updEntries);
+    setLastAddId(entry.id);
+    setTimeout(() => setLastAddId(null), 2000);
+
+    const pred = computePred(updEntries, targetM, cal);
+    setLivePred(pred);
+
+    if (pred) {
+      const rec: PredictionRecord = {
+        id: crypto.randomUUID(),
+        betTime: pred.betTime,
+        betSeconds: pred.betSeconds,
+        targetMult: targetM,
+        status: "pending",
+        correction: 0,
+        timestamp: Date.now(),
+        crashRef: timeIn.trim(),
+      };
+      setPredHistory(prev => [rec, ...prev].slice(0, 30));
+    }
+
+    setMultIn("");
+    setTimeIn("");
     multRef.current?.focus();
   };
 
   const handleRemoveCrash = (id: string) => {
-    const updated = entries.filter(e => e.id !== id);
-    setEntries(updated);
-    recalc(updated, targetMult, calibration);
+    const upd = entries.filter(e => e.id !== id);
+    setEntries(upd);
+    recalc(upd, targetM, cal);
   };
 
   const handleTargetChange = (v: number) => {
-    setTargetMult(v);
-    recalc(entries, v, calibration);
+    setTargetM(v);
+    recalc(entries, v, cal);
   };
 
-  const handleSubmitResult = () => {
-    setActualError("");
-    const actual = parseFloat(actualInput.replace(",", "."));
-    if (isNaN(actual) || actual < 1.0) { setActualError("Multiplicateur obtenu invalide"); return; }
-    if (!prediction) return;
+  /* Won / Lost button on history row */
+  const handlePredOutcome = (recId: string, won: boolean) => {
+    const rec = predHistory.find(r => r.id === recId);
+    if (!rec || rec.status !== "pending") return;
 
-    const { newCal, correction, success } = applyCorrection(calibration, actual, targetMult, feedbacks);
+    // Assume crashed at 55% of target if lost, or 120% if won
+    const assumedActual = won ? rec.targetMult * 1.2 : rec.targetMult * 0.55;
+    const { newCal, correction, success } = applyCorrection(cal, assumedActual, rec.targetMult, feedbacks);
 
     const fb: FeedbackEntry = {
       id: crypto.randomUUID(),
-      predicted: prediction.betTime,
-      target: targetMult,
+      predicted: rec.betTime,
+      target: rec.targetMult,
+      actual: assumedActual,
+      success,
+      correction,
+      timestamp: Date.now(),
+      source: "button",
+    };
+
+    setCal(newCal);
+    setFeedbacks(prev => [...prev, fb]);
+    setPredHistory(prev =>
+      prev.map(r => r.id === recId ? { ...r, status: won ? "won" : "lost", correction } : r)
+    );
+    recalc(entries, targetM, newCal);
+
+    showToast(
+      won,
+      won
+        ? "Gagné ✓ — prédiction validée, buffer légèrement réduit"
+        : `Perdu — modèle corrigé (+${correction}s de buffer)`
+    );
+  };
+
+  /* Manual multiplier result */
+  const handleManualResult = () => {
+    setActualErr("");
+    const actual = parseFloat(actualIn.replace(",", "."));
+    if (isNaN(actual) || actual < 1.0) { setActualErr("Valeur invalide"); return; }
+    if (!livePred) return;
+
+    const { newCal, correction, success } = applyCorrection(cal, actual, targetM, feedbacks);
+    const fb: FeedbackEntry = {
+      id: crypto.randomUUID(),
+      predicted: livePred.betTime,
+      target: targetM,
       actual,
       success,
       correction,
       timestamp: Date.now(),
+      source: "manual",
     };
 
-    setCalibration(newCal);
-    const updatedFeedbacks = [...feedbacks, fb];
-    setFeedbacks(updatedFeedbacks);
-    setLastFeedback(fb);
-    setActualInput("");
-
-    // Recalculate prediction with new calibration
-    recalc(entries, targetMult, newCal);
-    setTimeout(() => setLastFeedback(null), 4000);
+    setCal(newCal);
+    setFeedbacks(prev => [...prev, fb]);
+    setActualIn("");
+    recalc(entries, targetM, newCal);
+    showToast(
+      success,
+      success
+        ? `${actual.toFixed(2)}× atteint — prédiction validée`
+        : `${actual.toFixed(2)}× < ${targetM}× — modèle corrigé (+${correction}s)`
+    );
   };
 
   const handleReset = () => {
-    setEntries([]);
-    setFeedbacks([]);
-    setCalibration(DEFAULT_CALIBRATION);
-    setPrediction(null);
-    setActualInput("");
-    setMultInput("");
-    setTimeInput("");
-    setLastFeedback(null);
+    setEntries([]); setFeedbacks([]); setPredHistory([]);
+    setCal(DEFAULT_CAL); setLivePred(null);
+    setActualIn(""); setMultIn(""); setTimeIn("");
   };
 
-  const isNow = countdown === "NOW";
-  const isSoon = countdown && countdown !== "Passé" && countdown !== "NOW" && prediction
-    ? prediction.betSeconds - nowSeconds() <= 30
-    : false;
+  /* derived */
+  const isNow   = countdown === "now";
+  const isSoon  = countdown && countdown !== "past" && countdown !== "now" && livePred
+    ? livePred.betSeconds - nowSec() <= 30 : false;
 
-  const confidenceColor = (c: number) =>
-    c >= 75 ? "hsl(175, 70%, 55%)" : c >= 60 ? "hsl(45, 90%, 55%)" : "hsl(265, 70%, 65%)";
+  const confColor = (c: number) =>
+    c >= 75 ? "hsl(175,70%,55%)" : c >= 60 ? "hsl(45,90%,55%)" : "hsl(265,70%,65%)";
 
-  const calQuality = calibration.adjustments === 0 ? "Défaut"
-    : calibration.adjustments < 3 ? "En apprentissage"
-    : calibration.successRate >= 70 ? "Précis"
-    : calibration.successRate >= 50 ? "En correction"
+  const calLabel = cal.adjustments === 0 ? "Défaut"
+    : cal.adjustments < 3          ? "En apprentissage"
+    : cal.successRate >= 70        ? "Précis"
+    : cal.successRate >= 50        ? "En correction"
     : "Ajustement fort";
 
-  const calQualityColor = calibration.adjustments === 0 ? "hsl(215,20%,50%)"
-    : calibration.successRate >= 70 ? "hsl(175, 70%, 60%)"
-    : calibration.successRate >= 50 ? "hsl(45, 90%, 60%)"
-    : "hsl(0, 72%, 65%)";
+  const calColor = cal.adjustments === 0 ? "hsl(215,20%,50%)"
+    : cal.successRate >= 70 ? "hsl(175,70%,60%)"
+    : cal.successRate >= 50 ? "hsl(45,90%,60%)"
+    : "hsl(0,72%,65%)";
+
+  const wonCount  = predHistory.filter(r => r.status === "won").length;
+  const lostCount = predHistory.filter(r => r.status === "lost").length;
+  const pendCount = predHistory.filter(r => r.status === "pending").length;
 
   return (
-    <div className="min-h-screen px-4 py-6 md:py-10">
-      <div className="max-w-5xl mx-auto">
+    <div className="min-h-screen px-4 py-6 md:py-8">
+      <div className="max-w-6xl mx-auto">
 
         {/* Header */}
-        <div className="flex items-center justify-between mb-7 animate-fade-in">
+        <div className="flex items-center justify-between mb-6 animate-fade-in">
           <div>
             <div className="flex items-center gap-3 mb-1">
               <span className="text-3xl rocket-icon">🚀</span>
-              <h1 className="text-2xl md:text-3xl font-bold glow-text" style={{ color: "hsl(265, 80%, 75%)" }}>
+              <h1 className="text-2xl md:text-3xl font-bold glow-text" style={{ color: "hsl(265,80%,75%)" }}>
                 CosmoX Predictor
               </h1>
             </div>
-            <p className="text-xs" style={{ color: "hsl(215, 20%, 45%)" }}>
-              Prédicteur auto-calibré — bet261.mg CosmoX
-            </p>
+            <p className="text-xs" style={{ color: "hsl(215,20%,45%)" }}>Prédicteur auto-calibré — bet261.mg CosmoX</p>
           </div>
           <div className="text-right">
-            <div className="font-mono text-xl font-bold" style={{ color: "hsl(175, 70%, 60%)" }}>{currentTime}</div>
-            <div className="text-xs" style={{ color: "hsl(215, 20%, 40%)" }}>Heure locale</div>
+            <div className="font-mono text-xl font-bold" style={{ color: "hsl(175,70%,60%)" }}>{nowTime}</div>
+            <div className="text-xs" style={{ color: "hsl(215,20%,40%)" }}>Heure locale</div>
           </div>
         </div>
 
-        {/* Feedback toast */}
-        {lastFeedback && (
-          <div
-            className="animate-slide-in-up rounded-xl p-3 mb-5 flex items-center gap-3"
-            style={{
-              background: lastFeedback.success ? "hsla(175,70%,40%,0.15)" : "hsla(265,70%,55%,0.12)",
-              border: `1px solid ${lastFeedback.success ? "hsla(175,70%,50%,0.4)" : "hsla(265,70%,55%,0.35)"}`,
-            }}
-          >
-            <span className="text-2xl">{lastFeedback.success ? "✅" : "🔧"}</span>
-            <div>
-              <div className="font-semibold text-sm" style={{ color: lastFeedback.success ? "hsl(175,70%,65%)" : "hsl(265,70%,75%)" }}>
-                {lastFeedback.success
-                  ? `Succès ! ${lastFeedback.actual.toFixed(2)}× atteint — prédiction validée`
-                  : `Résultat ${lastFeedback.actual.toFixed(2)}× < ${lastFeedback.target}× — modèle auto-corrigé (+${lastFeedback.correction}s de buffer)`}
-              </div>
-              <div className="text-xs mt-0.5" style={{ color: "hsl(215,20%,50%)" }}>
-                {lastFeedback.success
-                  ? "Légère réduction du buffer pour plus de précision"
-                  : `Nouvelle prédiction recalculée avec buffer = ${calibration.entryBuffer.toFixed(1)}s`}
-              </div>
-            </div>
+        {/* Toast */}
+        {lastFb && (
+          <div className="animate-slide-in-up rounded-xl p-3 mb-5 flex items-center gap-3"
+            style={{ background: lastFb.success ? "hsla(175,70%,40%,0.14)" : "hsla(265,70%,55%,0.12)", border: `1px solid ${lastFb.success ? "hsla(175,70%,50%,0.4)" : "hsla(265,70%,55%,0.35)"}` }}>
+            <span className="text-xl">{lastFb.success ? "✅" : "🔧"}</span>
+            <span className="text-sm font-medium" style={{ color: lastFb.success ? "hsl(175,70%,65%)" : "hsl(265,70%,75%)" }}>
+              {lastFb.msg}
+            </span>
           </div>
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
 
-          {/* LEFT COLUMN */}
-          <div className="lg:col-span-4 flex flex-col gap-5">
+          {/* ── LEFT ── */}
+          <div className="lg:col-span-4 flex flex-col gap-4">
 
             {/* Crash input */}
             <div className="glass-card rounded-xl p-5 animate-slide-in-up">
-              <h2 className="text-xs font-semibold uppercase tracking-widest mb-4" style={{ color: "hsl(265, 70%, 70%)" }}>
-                Ajouter un crash observé
-              </h2>
+              <h2 className="text-xs font-semibold uppercase tracking-widest mb-4" style={{ color: "hsl(265,70%,70%)" }}>Ajouter un crash observé</h2>
               <div className="space-y-3">
                 <div>
                   <label className="block text-xs mb-1.5" style={{ color: "hsl(215,20%,55%)" }}>Multiplicateur de crash</label>
-                  <input
-                    ref={multRef}
-                    className="input-field"
-                    inputMode="decimal"
-                    placeholder="Ex: 2.36"
-                    value={multInput}
-                    onChange={e => setMultInput(e.target.value)}
-                    onKeyDown={e => e.key === "Enter" && handleAddCrash()}
-                  />
+                  <input ref={multRef} className="input-field" inputMode="decimal" placeholder="Ex: 2.36"
+                    value={multIn} onChange={e => setMultIn(e.target.value)} onKeyDown={e => e.key === "Enter" && handleAddCrash()} />
                 </div>
                 <div>
                   <label className="block text-xs mb-1.5" style={{ color: "hsl(215,20%,55%)" }}>Heure du crash (HH:MM:SS)</label>
-                  <input
-                    className="input-field"
-                    placeholder="Ex: 19:50:04"
-                    value={timeInput}
-                    onChange={e => setTimeInput(e.target.value)}
-                    onKeyDown={e => e.key === "Enter" && handleAddCrash()}
-                  />
+                  <input className="input-field" placeholder="Ex: 19:50:04"
+                    value={timeIn} onChange={e => setTimeIn(e.target.value)} onKeyDown={e => e.key === "Enter" && handleAddCrash()} />
                 </div>
-                {addError && <p className="text-xs animate-fade-in" style={{ color: "hsl(0,72%,62%)" }}>⚠ {addError}</p>}
-                <button className="btn-primary w-full" onClick={handleAddCrash}>
-                  + Ajouter et Prédire
-                </button>
+                {addErr && <p className="text-xs animate-fade-in" style={{ color: "hsl(0,72%,62%)" }}>⚠ {addErr}</p>}
+                <button className="btn-primary w-full" onClick={handleAddCrash}>+ Ajouter et Prédire</button>
               </div>
             </div>
 
-            {/* Target multiplier */}
-            <div className="glass-card rounded-xl p-5">
-              <h2 className="text-xs font-semibold uppercase tracking-widest mb-3" style={{ color: "hsl(265, 70%, 70%)" }}>
-                Multiplicateur cible
-              </h2>
+            {/* Target */}
+            <div className="glass-card rounded-xl p-4">
+              <h2 className="text-xs font-semibold uppercase tracking-widest mb-3" style={{ color: "hsl(265,70%,70%)" }}>Multiplicateur cible</h2>
               <div className="grid grid-cols-4 gap-2 mb-3">
-                {[2, 3, 5, 10].map(v => (
-                  <button
-                    key={v}
-                    onClick={() => handleTargetChange(v)}
-                    className="py-2 rounded-lg text-sm font-bold transition-all duration-200"
-                    style={{
-                      background: targetMult === v ? "linear-gradient(135deg,hsl(265,80%,55%),hsl(265,80%,45%))" : "hsla(220,15%,14%,0.8)",
-                      color: targetMult === v ? "white" : "hsl(215,20%,60%)",
-                      border: targetMult === v ? "1px solid hsla(265,80%,70%,0.5)" : "1px solid hsla(220,15%,20%,0.5)",
-                      boxShadow: targetMult === v ? "0 0 12px hsla(265,80%,60%,0.3)" : "none",
-                    }}
-                  >{v}×</button>
+                {[2,3,5,10].map(v => (
+                  <button key={v} onClick={() => handleTargetChange(v)} className="py-2 rounded-lg text-sm font-bold transition-all duration-200"
+                    style={{ background: targetM===v ? "linear-gradient(135deg,hsl(265,80%,55%),hsl(265,80%,45%))" : "hsla(220,15%,14%,0.8)",
+                      color: targetM===v ? "white" : "hsl(215,20%,60%)", border: targetM===v ? "1px solid hsla(265,80%,70%,0.5)" : "1px solid hsla(220,15%,20%,0.5)",
+                      boxShadow: targetM===v ? "0 0 12px hsla(265,80%,60%,0.3)" : "none" }}>{v}×</button>
                 ))}
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-xs whitespace-nowrap" style={{ color: "hsl(215,20%,50%)" }}>Perso:</span>
-                <input
-                  className="input-field"
-                  style={{ padding: "0.4rem 0.7rem", fontSize: "0.85rem" }}
-                  type="number" min="1.5" max="100" step="0.5"
-                  value={targetMult}
-                  onChange={e => handleTargetChange(parseFloat(e.target.value) || 3)}
-                />
+                <input className="input-field" style={{ padding:"0.4rem 0.7rem", fontSize:"0.85rem" }}
+                  type="number" min="1.5" max="100" step="0.5" value={targetM}
+                  onChange={e => handleTargetChange(parseFloat(e.target.value)||3)} />
               </div>
             </div>
 
-            {/* Calibration status */}
-            <div className="glass-card rounded-xl p-5">
+            {/* Calibration */}
+            <div className="glass-card rounded-xl p-4">
               <div className="flex items-center justify-between mb-3">
-                <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265, 70%, 70%)" }}>
-                  Calibration auto
-                </h2>
-                <span className="badge" style={{ background: "hsla(265,60%,50%,0.1)", color: calQualityColor, border: `1px solid ${calQualityColor}44` }}>
-                  {calQuality}
-                </span>
+                <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265,70%,70%)" }}>Calibration auto</h2>
+                <span className="badge" style={{ background: "hsla(265,60%,50%,0.1)", color: calColor, border: `1px solid ${calColor}44` }}>{calLabel}</span>
               </div>
-              <div className="space-y-2 text-xs">
+              <div className="space-y-1.5 text-xs">
                 <div className="flex justify-between">
                   <span style={{ color: "hsl(215,20%,50%)" }}>Buffer d'entrée</span>
-                  <span className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{calibration.entryBuffer.toFixed(1)}s</span>
+                  <span className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{cal.entryBuffer.toFixed(1)}s</span>
                 </div>
                 <div className="flex justify-between">
-                  <span style={{ color: "hsl(215,20%,50%)" }}>Corrections appliquées</span>
-                  <span className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{calibration.adjustments}</span>
+                  <span style={{ color: "hsl(215,20%,50%)" }}>Corrections</span>
+                  <span className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{cal.adjustments}</span>
                 </div>
-                {calibration.adjustments > 0 && (
-                  <>
-                    <div className="flex justify-between">
-                      <span style={{ color: "hsl(215,20%,50%)" }}>Taux de succès</span>
-                      <span className="font-mono font-semibold" style={{ color: confidenceColor(calibration.successRate) }}>
-                        {calibration.successRate}%
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span style={{ color: "hsl(215,20%,50%)" }}>Correction moy.</span>
-                      <span className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>
-                        {calibration.avgCorrection > 0 ? `+${calibration.avgCorrection}s` : "—"}
-                      </span>
-                    </div>
-                  </>
+                {cal.adjustments > 0 && (
+                  <div className="flex justify-between">
+                    <span style={{ color: "hsl(215,20%,50%)" }}>Taux de succès</span>
+                    <span className="font-mono font-semibold" style={{ color: confColor(cal.successRate) }}>{cal.successRate}%</span>
+                  </div>
                 )}
               </div>
               <div className="mt-3 progress-bar-track">
-                <div
-                  className="progress-bar-fill"
-                  style={{
-                    width: `${calibration.adjustments === 0 ? 10 : Math.min(100, calibration.successRate)}%`,
-                    background: `linear-gradient(90deg, ${calQualityColor}, ${calQualityColor}88)`,
-                  }}
-                />
+                <div className="progress-bar-fill" style={{ width: `${cal.adjustments===0?10:Math.min(100,cal.successRate)}%`, background: `linear-gradient(90deg,${calColor},${calColor}88)` }} />
               </div>
-              {calibration.adjustments > 0 && (
-                <button
-                  onClick={() => setShowCalHistory(!showCalHistory)}
-                  className="text-xs mt-3 underline"
-                  style={{ background: "none", border: "none", cursor: "pointer", color: "hsl(215,20%,45%)" }}
-                >
-                  {showCalHistory ? "Masquer" : "Voir"} l'historique ({feedbacks.length})
-                </button>
-              )}
-              {calibration.adjustments > 0 && (
-                <button
-                  onClick={handleReset}
-                  className="text-xs mt-2 ml-3"
-                  style={{ background: "none", border: "none", cursor: "pointer", color: "hsl(0,60%,55%)", textDecoration: "underline" }}
-                >
+              {cal.adjustments > 0 && (
+                <button onClick={handleReset} className="text-xs mt-3" style={{ background:"none", border:"none", cursor:"pointer", color:"hsl(0,60%,55%)", textDecoration:"underline" }}>
                   Réinitialiser
                 </button>
               )}
             </div>
 
-            {/* Cal history */}
-            {showCalHistory && feedbacks.length > 0 && (
-              <div className="glass-card rounded-xl p-4 animate-slide-in-up">
-                <h2 className="text-xs font-semibold uppercase tracking-widest mb-3" style={{ color: "hsl(265, 70%, 70%)" }}>
-                  Historique des résultats
-                </h2>
-                <div className="overflow-y-auto scrollbar-thin" style={{ maxHeight: "200px" }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Mis à</th>
-                        <th>Obtenu</th>
-                        <th>Statut</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[...feedbacks].reverse().map(f => (
-                        <tr key={f.id}>
-                          <td style={{ fontFamily: "var(--app-font-mono)", fontSize: "0.8rem", color: "hsl(215,30%,65%)" }}>{f.predicted}</td>
-                          <td>
-                            <span className={getMultiplierBadgeClass(f.actual)}>{f.actual.toFixed(2)}×</span>
-                          </td>
-                          <td>
-                            {f.success
-                              ? <span style={{ color: "hsl(175,70%,55%)", fontSize: "0.8rem" }}>✓ OK</span>
-                              : <span style={{ color: "hsl(265,70%,65%)", fontSize: "0.8rem" }}>+{f.correction}s</span>
-                            }
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
             {/* Crash history */}
             {entries.length > 0 && (
               <div className="glass-card rounded-xl p-4 animate-slide-in-up">
                 <div className="flex items-center justify-between mb-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265, 70%, 70%)" }}>
-                    Crashs ({entries.length})
-                  </h2>
-                  <button onClick={() => { setEntries([]); setPrediction(null); }}
-                    style={{ fontSize: "0.7rem", color: "hsl(0,60%,55%)", cursor: "pointer", background: "none", border: "none", textDecoration: "underline" }}>
-                    Effacer
-                  </button>
+                  <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265,70%,70%)" }}>Crashs ({entries.length})</h2>
+                  <button onClick={() => { setEntries([]); setLivePred(null); }}
+                    style={{ fontSize:"0.7rem", color:"hsl(0,60%,55%)", cursor:"pointer", background:"none", border:"none", textDecoration:"underline" }}>Effacer</button>
                 </div>
-                <div className="overflow-y-auto scrollbar-thin" style={{ maxHeight: "180px" }}>
+                <div className="overflow-y-auto scrollbar-thin" style={{ maxHeight:"160px" }}>
                   <table>
                     <thead><tr><th>Mult.</th><th>Heure</th><th></th></tr></thead>
                     <tbody>
                       {[...entries].reverse().map(e => (
-                        <tr key={e.id} className={e.id === lastAddedId ? "animate-fade-in" : ""}
-                          style={{ background: e.id === lastAddedId ? "hsla(265,60%,60%,0.08)" : "transparent" }}>
-                          <td><span className={getMultiplierBadgeClass(e.multiplier)}>{e.multiplier.toFixed(2)}×</span></td>
-                          <td style={{ fontFamily: "var(--app-font-mono)", color: "hsl(215,30%,70%)", fontSize: "0.82rem" }}>{e.crashTime}</td>
+                        <tr key={e.id} className={e.id===lastAddId?"animate-fade-in":""} style={{ background: e.id===lastAddId?"hsla(265,60%,60%,0.08)":"transparent" }}>
+                          <td><span className={multBadge(e.multiplier)}>{e.multiplier.toFixed(2)}×</span></td>
+                          <td style={{ fontFamily:"var(--app-font-mono)", color:"hsl(215,30%,70%)", fontSize:"0.82rem" }}>{e.crashTime}</td>
                           <td><button className="btn-ghost" onClick={() => handleRemoveCrash(e.id)}>✕</button></td>
                         </tr>
                       ))}
@@ -608,211 +528,219 @@ export default function App() {
             )}
           </div>
 
-          {/* RIGHT COLUMN */}
-          <div className="lg:col-span-8 flex flex-col gap-5">
-            {prediction ? (
+          {/* ── RIGHT ── */}
+          <div className="lg:col-span-8 flex flex-col gap-4">
+
+            {livePred ? (
               <>
                 {/* Main prediction */}
-                <div
-                  className="glass-card rounded-xl p-6 animate-slide-in-up"
-                  style={{
-                    border: isNow ? "1px solid hsla(175,70%,55%,0.6)" : isSoon ? "1px solid hsla(265,80%,65%,0.5)" : "1px solid hsla(265,50%,50%,0.15)",
-                    boxShadow: isNow ? "0 0 30px hsla(175,70%,45%,0.25)" : isSoon ? "0 0 20px hsla(265,80%,65%,0.2)" : "none",
-                  }}
-                >
-                  <div className="flex items-center justify-between mb-5">
-                    <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265,70%,70%)" }}>Prédiction</h2>
+                <div className="glass-card rounded-xl p-6 animate-slide-in-up"
+                  style={{ border: isNow ? "1px solid hsla(175,70%,55%,0.6)" : isSoon ? "1px solid hsla(265,80%,65%,0.5)" : "1px solid hsla(265,50%,50%,0.15)",
+                    boxShadow: isNow ? "0 0 30px hsla(175,70%,45%,0.25)" : isSoon ? "0 0 20px hsla(265,80%,65%,0.2)" : "none" }}>
+
+                  <div className="flex items-center justify-between mb-4">
+                    <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265,70%,70%)" }}>Prédiction en cours</h2>
                     <div className="flex items-center gap-2">
-                      {calibration.adjustments > 0 && (
-                        <span className="badge badge-green">🔧 Auto-calibré</span>
-                      )}
-                      <span className={`badge ${isNow ? "badge-green" : "badge-purple"}`}>
-                        {isNow ? "MISEZ !" : `Cible ${prediction.targetMultiplier}×`}
-                      </span>
+                      {cal.adjustments > 0 && <span className="badge badge-green">🔧 Calibré</span>}
+                      <span className={`badge ${isNow ? "badge-green" : "badge-purple"}`}>Cible {livePred.targetMultiplier}×</span>
                     </div>
                   </div>
 
-                  <div className="text-center mb-6">
-                    <p className="text-xs uppercase tracking-widest mb-2" style={{ color: "hsl(215,20%,45%)" }}>
-                      Heure recommandée pour miser
-                    </p>
-                    <div
-                      className={`text-5xl md:text-6xl font-bold font-mono ${isNow ? "accent-glow-text countdown-tick" : "glow-text"}`}
-                      style={{ color: isNow ? "hsl(175,70%,60%)" : "hsl(265,80%,80%)" }}
-                    >
-                      {prediction.betTime}
+                  <div className="text-center mb-5">
+                    <p className="text-xs uppercase tracking-widest mb-2" style={{ color: "hsl(215,20%,45%)" }}>Heure recommandée pour miser</p>
+                    <div className={`text-5xl md:text-6xl font-bold font-mono ${isNow ? "accent-glow-text countdown-tick" : "glow-text"}`}
+                      style={{ color: isNow ? "hsl(175,70%,60%)" : "hsl(265,80%,80%)" }}>
+                      {livePred.betTime}
                     </div>
-                    <div className="mt-4 flex items-center justify-center gap-2">
+
+                    <div className="mt-4 flex items-center justify-center">
                       {isNow ? (
                         <div className="text-xl font-bold px-6 py-2 rounded-full countdown-tick"
                           style={{ background: "linear-gradient(135deg,hsl(175,70%,40%),hsl(175,70%,30%))", color: "white", boxShadow: "0 0 20px hsla(175,70%,45%,0.5)" }}>
                           MISEZ MAINTENANT !
                         </div>
-                      ) : countdown === "Passé" ? (
-                        <span style={{ color: "hsl(215,20%,40%)", fontSize: "0.9rem" }}>Créneau passé — entrez votre résultat ci-dessous</span>
+                      ) : countdown === "past" ? (
+                        <span style={{ color: "hsl(215,20%,40%)", fontSize: "0.85rem" }}>Créneau passé — marquez le résultat dans l'historique</span>
                       ) : (
                         <div className="flex items-center gap-2">
-                          <span className="text-xs" style={{ color: "hsl(215,20%,50%)" }}>Temps restant:</span>
-                          <span className={`text-2xl font-bold font-mono ${isSoon ? "countdown-tick" : ""}`}
-                            style={{ color: isSoon ? "hsl(30,90%,65%)" : "hsl(265,60%,70%)" }}>
-                            {countdown}
-                          </span>
+                          <span className="text-xs" style={{ color: "hsl(215,20%,50%)" }}>Dans:</span>
+                          <span className={`text-2xl font-bold font-mono ${isSoon?"countdown-tick":""}`}
+                            style={{ color: isSoon ? "hsl(30,90%,65%)" : "hsl(265,60%,70%)" }}>{countdown}</span>
                         </div>
                       )}
                     </div>
                   </div>
 
-                  {/* Progress */}
-                  {countdown && countdown !== "Passé" && countdown !== "NOW" && (
-                    <div className="mb-5">
-                      <div className="progress-bar-track">
-                        <div className="progress-bar-fill"
-                          style={{ width: `${Math.max(0, Math.min(100, 100 - ((prediction.betSeconds - nowSeconds()) / (prediction.avgCooldown + prediction.timeToTarget)) * 100))}%` }} />
-                      </div>
+                  {countdown && countdown !== "past" && countdown !== "now" && (
+                    <div className="mb-4 progress-bar-track">
+                      <div className="progress-bar-fill"
+                        style={{ width: `${Math.max(0,Math.min(100,100-((livePred.betSeconds-nowSec())/(livePred.avgCooldown+livePred.timeToTarget))*100))}%` }} />
                     </div>
                   )}
 
-                  {/* Confidence */}
-                  <div className="mb-4">
-                    <div className="flex justify-between text-xs mb-1.5">
-                      <span style={{ color: "hsl(215,20%,50%)" }}>Confiance</span>
-                      <span style={{ color: confidenceColor(prediction.confidence), fontWeight: 600 }}>{prediction.confidence}%</span>
+                  <div className="flex gap-2 mb-4 text-xs">
+                    <div className="stat-card flex-1 text-center">
+                      <div style={{ color: "hsl(215,20%,45%)" }} className="mb-1">Prochain round</div>
+                      <div className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{livePred.nextRoundStart}</div>
+                    </div>
+                    <div className="stat-card flex-1 text-center">
+                      <div style={{ color: "hsl(215,20%,45%)" }} className="mb-1">Cooldown</div>
+                      <div className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>{livePred.avgCooldown}s</div>
+                    </div>
+                    <div className="stat-card flex-1 text-center">
+                      <div style={{ color: "hsl(215,20%,45%)" }} className="mb-1">Vers {livePred.targetMultiplier}×</div>
+                      <div className="font-mono font-semibold" style={{ color: "hsl(265,60%,75%)" }}>~{livePred.timeToTarget}s</div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span style={{ color: "hsl(215,20%,50%)" }}>Confiance · {livePred.method}</span>
+                      <span style={{ color: confColor(livePred.confidence), fontWeight:600 }}>{livePred.confidence}%</span>
                     </div>
                     <div className="progress-bar-track">
                       <div className="progress-bar-fill"
-                        style={{ width: `${prediction.confidence}%`, background: `linear-gradient(90deg,${confidenceColor(prediction.confidence)},${confidenceColor(prediction.confidence)}88)` }} />
-                    </div>
-                    <p className="text-xs mt-1" style={{ color: "hsl(215,20%,40%)" }}>Méthode: {prediction.method}</p>
-                  </div>
-
-                  {/* Stats */}
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="stat-card">
-                      <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Prochain round</div>
-                      <div className="font-mono font-semibold text-sm" style={{ color: "hsl(265,60%,75%)" }}>{prediction.nextRoundStart}</div>
-                    </div>
-                    <div className="stat-card">
-                      <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Cooldown</div>
-                      <div className="font-mono font-semibold text-sm" style={{ color: "hsl(265,60%,75%)" }}>{prediction.avgCooldown}s</div>
-                    </div>
-                    <div className="stat-card">
-                      <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Vers {prediction.targetMultiplier}×</div>
-                      <div className="font-mono font-semibold text-sm" style={{ color: "hsl(265,60%,75%)" }}>~{prediction.timeToTarget}s</div>
+                        style={{ width:`${livePred.confidence}%`, background:`linear-gradient(90deg,${confColor(livePred.confidence)},${confColor(livePred.confidence)}88)` }} />
                     </div>
                   </div>
                 </div>
 
-                {/* === RESULT FEEDBACK CARD === */}
-                <div
-                  className="glass-card rounded-xl p-5 animate-slide-in-up"
-                  style={{ border: "1px solid hsla(175,70%,45%,0.2)" }}
-                >
-                  <div className="flex items-center gap-2 mb-4">
-                    <span className="text-lg">🎯</span>
+                {/* Manual result input */}
+                <div className="glass-card rounded-xl p-4 animate-slide-in-up"
+                  style={{ border: "1px solid hsla(175,70%,45%,0.18)" }}>
+                  <div className="flex items-center gap-2 mb-3">
+                    <span>🎯</span>
                     <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(175,70%,65%)" }}>
-                      Résultat réel obtenu — Auto-correction
+                      Résultat réel (multiplicateur exact)
                     </h2>
                   </div>
-
-                  <p className="text-xs mb-4" style={{ color: "hsl(215,20%,55%)" }}>
-                    Après votre mise, entrez le multiplicateur affiché au crash. Si inférieur à <strong style={{ color: "hsl(265,70%,75%)" }}>{prediction.targetMultiplier}×</strong>, le modèle se corrige automatiquement pour les prochaines prédictions.
-                  </p>
-
                   <div className="flex gap-3 items-end">
                     <div className="flex-1">
-                      <label className="block text-xs mb-1.5" style={{ color: "hsl(215,20%,55%)" }}>
-                        Multiplicateur obtenu au crash
-                      </label>
-                      <input
-                        className="input-field"
-                        inputMode="decimal"
-                        placeholder={`Ex: 1.85 (cible: ${prediction.targetMultiplier}×)`}
-                        value={actualInput}
-                        onChange={e => setActualInput(e.target.value)}
-                        onKeyDown={e => e.key === "Enter" && handleSubmitResult()}
-                      />
+                      <input className="input-field" inputMode="decimal" placeholder={`Mult. obtenu (cible: ${livePred.targetMultiplier}×)`}
+                        value={actualIn} onChange={e => setActualIn(e.target.value)} onKeyDown={e => e.key === "Enter" && handleManualResult()} />
                     </div>
-                    <button
-                      className="btn-primary"
-                      style={{ whiteSpace: "nowrap", padding: "0.65rem 1.2rem" }}
-                      onClick={handleSubmitResult}
-                    >
+                    <button className="btn-primary" style={{ whiteSpace:"nowrap", padding:"0.65rem 1.2rem" }} onClick={handleManualResult}>
                       Corriger →
                     </button>
                   </div>
-
-                  {actualError && <p className="text-xs mt-2 animate-fade-in" style={{ color: "hsl(0,72%,62%)" }}>⚠ {actualError}</p>}
-
-                  {/* Visual explanation */}
-                  <div className="mt-4 grid grid-cols-2 gap-3">
-                    <div className="rounded-lg p-3 text-xs"
-                      style={{ background: "hsla(175,70%,40%,0.08)", border: "1px solid hsla(175,70%,45%,0.2)" }}>
-                      <div className="font-semibold mb-1" style={{ color: "hsl(175,70%,65%)" }}>✓ Résultat ≥ {prediction.targetMultiplier}×</div>
-                      <span style={{ color: "hsl(215,20%,50%)" }}>Prédiction validée — le buffer se réduit légèrement pour plus de précision</span>
-                    </div>
-                    <div className="rounded-lg p-3 text-xs"
-                      style={{ background: "hsla(265,70%,50%,0.08)", border: "1px solid hsla(265,70%,50%,0.2)" }}>
-                      <div className="font-semibold mb-1" style={{ color: "hsl(265,70%,75%)" }}>✗ Résultat &lt; {prediction.targetMultiplier}×</div>
-                      <span style={{ color: "hsl(215,20%,50%)" }}>Le modèle augmente le buffer d'entrée et recalcule la prédiction</span>
-                    </div>
-                  </div>
+                  {actualErr && <p className="text-xs mt-2 animate-fade-in" style={{ color: "hsl(0,72%,62%)" }}>⚠ {actualErr}</p>}
                 </div>
 
-                {/* Calibration detail when active */}
-                {calibration.adjustments >= 1 && (
-                  <div className="glass-card rounded-xl p-5 animate-slide-in-up">
-                    <h2 className="text-xs font-semibold uppercase tracking-widest mb-3" style={{ color: "hsl(265,70%,70%)" }}>
-                      Paramètres du modèle calibré
-                    </h2>
-                    <div className="grid grid-cols-3 gap-3 text-center">
-                      <div className="stat-card">
-                        <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Buffer actuel</div>
-                        <div className="font-mono font-bold text-lg" style={{ color: "hsl(265,70%,75%)" }}>{calibration.entryBuffer.toFixed(1)}s</div>
-                        <div className="text-xs mt-0.5" style={{ color: "hsl(215,20%,40%)" }}>
-                          {calibration.entryBuffer > DEFAULT_CALIBRATION.entryBuffer
-                            ? `+${(calibration.entryBuffer - DEFAULT_CALIBRATION.entryBuffer).toFixed(1)}s corrigé`
-                            : "Défaut"}
-                        </div>
-                      </div>
-                      <div className="stat-card">
-                        <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Taux succès</div>
-                        <div className="font-mono font-bold text-lg" style={{ color: confidenceColor(calibration.successRate) }}>
-                          {calibration.successRate}%
-                        </div>
-                        <div className="text-xs mt-0.5" style={{ color: "hsl(215,20%,40%)" }}>{feedbacks.length} mises</div>
-                      </div>
-                      <div className="stat-card">
-                        <div className="text-xs mb-1" style={{ color: "hsl(215,20%,45%)" }}>Facteur K</div>
-                        <div className="font-mono font-bold text-lg" style={{ color: "hsl(265,70%,75%)" }}>
-                          {calibration.kFactor.toFixed(1)}
-                        </div>
-                        <div className="text-xs mt-0.5" style={{ color: "hsl(215,20%,40%)" }}>vitesse de croissance</div>
-                      </div>
+                {/* ── PREDICTION HISTORY ── */}
+                <div className="glass-card rounded-xl p-5 animate-slide-in-up">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="flex items-center gap-3">
+                      <h2 className="text-xs font-semibold uppercase tracking-widest" style={{ color: "hsl(265,70%,70%)" }}>
+                        Historique des prédictions
+                      </h2>
+                      <span className="badge badge-purple">{predHistory.length}</span>
                     </div>
+                    {predHistory.length > 0 && (
+                      <div className="flex items-center gap-3 text-xs">
+                        <span style={{ color: "hsl(175,70%,55%)" }}>✓ {wonCount} gagné</span>
+                        <span style={{ color: "hsl(0,72%,62%)" }}>✗ {lostCount} perdu</span>
+                        {pendCount > 0 && <span style={{ color: "hsl(215,20%,50%)" }}>⏳ {pendCount}</span>}
+                      </div>
+                    )}
                   </div>
-                )}
 
-                {/* Tip if few data */}
-                {entries.length < 3 && (
-                  <div className="rounded-xl p-4 animate-fade-in"
-                    style={{ background: "hsla(265,60%,50%,0.08)", border: "1px solid hsla(265,60%,50%,0.2)" }}>
-                    <p className="text-xs" style={{ color: "hsl(265,50%,70%)" }}>
-                      💡 Ajoutez encore <strong>{3 - entries.length}</strong> crash(s) pour améliorer la précision. Plus vous soumettez de résultats réels, plus le modèle s'affine.
+                  {predHistory.length === 0 ? (
+                    <div className="text-center py-6" style={{ color: "hsl(215,20%,40%)" }}>
+                      <div className="text-2xl mb-2">📋</div>
+                      <p className="text-xs">Les prédictions apparaîtront ici après chaque crash ajouté</p>
+                    </div>
+                  ) : (
+                    <div className="overflow-y-auto scrollbar-thin" style={{ maxHeight: "320px" }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Heure de mise</th>
+                            <th>Cible</th>
+                            <th>Basé sur</th>
+                            <th>Résultat</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {predHistory.map((rec, idx) => (
+                            <tr key={rec.id} className={idx === 0 ? "animate-fade-in" : ""}
+                              style={{ background: rec.status === "won" ? "hsla(175,70%,40%,0.05)" : rec.status === "lost" ? "hsla(0,72%,55%,0.05)" : "transparent" }}>
+                              <td>
+                                <span className="font-mono font-bold text-sm" style={{ color: "hsl(265,80%,80%)" }}>
+                                  {rec.betTime}
+                                </span>
+                                <div className="text-xs mt-0.5" style={{ color: "hsl(215,20%,38%)" }}>
+                                  {fmtTime(rec.timestamp)}
+                                </div>
+                              </td>
+                              <td>
+                                <span className={multBadge(rec.targetMult)}>{rec.targetMult}×</span>
+                              </td>
+                              <td>
+                                <span className="font-mono text-xs" style={{ color: "hsl(215,20%,55%)" }}>
+                                  {rec.crashRef || "—"}
+                                </span>
+                              </td>
+                              <td>
+                                {rec.status === "pending" ? (
+                                  <div className="flex gap-1.5">
+                                    <button
+                                      onClick={() => handlePredOutcome(rec.id, true)}
+                                      className="rounded-lg px-3 py-1.5 text-xs font-bold transition-all duration-150"
+                                      style={{ background: "hsla(175,70%,40%,0.15)", color: "hsl(175,70%,65%)", border: "1px solid hsla(175,70%,45%,0.4)", cursor: "pointer" }}
+                                      onMouseEnter={e => { (e.target as HTMLElement).style.background = "hsla(175,70%,40%,0.3)"; }}
+                                      onMouseLeave={e => { (e.target as HTMLElement).style.background = "hsla(175,70%,40%,0.15)"; }}
+                                    >
+                                      ✓ Gagné
+                                    </button>
+                                    <button
+                                      onClick={() => handlePredOutcome(rec.id, false)}
+                                      className="rounded-lg px-3 py-1.5 text-xs font-bold transition-all duration-150"
+                                      style={{ background: "hsla(0,72%,55%,0.12)", color: "hsl(0,72%,65%)", border: "1px solid hsla(0,72%,55%,0.35)", cursor: "pointer" }}
+                                      onMouseEnter={e => { (e.target as HTMLElement).style.background = "hsla(0,72%,55%,0.25)"; }}
+                                      onMouseLeave={e => { (e.target as HTMLElement).style.background = "hsla(0,72%,55%,0.12)"; }}
+                                    >
+                                      ✗ Perdu
+                                    </button>
+                                  </div>
+                                ) : rec.status === "won" ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="rounded-lg px-3 py-1.5 text-xs font-bold"
+                                      style={{ background: "hsla(175,70%,40%,0.2)", color: "hsl(175,70%,65%)", border: "1px solid hsla(175,70%,45%,0.4)" }}>
+                                      ✓ Gagné
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="rounded-lg px-3 py-1.5 text-xs font-bold"
+                                      style={{ background: "hsla(0,72%,55%,0.15)", color: "hsl(0,72%,65%)", border: "1px solid hsla(0,72%,55%,0.35)" }}>
+                                      ✗ Perdu {rec.correction > 0 ? `(+${rec.correction}s)` : ""}
+                                    </span>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {predHistory.length > 0 && predHistory.some(r => r.status === "pending") && (
+                    <p className="text-xs mt-3 pt-3" style={{ color: "hsl(215,20%,40%)", borderTop: "1px solid hsla(220,15%,14%,1)" }}>
+                      ⏳ Cliquez <strong style={{ color: "hsl(175,70%,55%)" }}>Gagné</strong> ou <strong style={{ color: "hsl(0,72%,62%)" }}>Perdu</strong> après chaque round pour affiner automatiquement la prédiction suivante.
                     </p>
-                  </div>
-                )}
+                  )}
+                </div>
               </>
             ) : (
-              <div className="glass-card rounded-xl flex flex-col items-center justify-center text-center p-12 animate-fade-in" style={{ minHeight: "320px" }}>
+              <div className="glass-card rounded-xl flex flex-col items-center justify-center text-center p-12 animate-fade-in" style={{ minHeight:"360px" }}>
                 <div className="text-5xl mb-4 rocket-icon">🚀</div>
                 <h3 className="text-lg font-semibold mb-2" style={{ color: "hsl(265,60%,75%)" }}>Prêt à prédire</h3>
                 <p className="text-sm mb-5" style={{ color: "hsl(215,20%,50%)" }}>
-                  Entrez un crash observé sur CosmoX bet261.mg pour obtenir votre prédiction, puis soumettez le résultat réel pour auto-calibrer.
+                  Entrez un crash observé sur CosmoX bet261.mg. Après chaque round, cliquez <strong style={{ color:"hsl(175,70%,60%)" }}>Gagné</strong> ou <strong style={{ color:"hsl(0,72%,62%)" }}>Perdu</strong> pour affiner le modèle.
                 </p>
-                <div className="text-xs rounded-lg p-3"
-                  style={{ background: "hsla(265,60%,50%,0.08)", border: "1px solid hsla(265,60%,50%,0.2)", color: "hsl(265,50%,70%)" }}>
-                  Exemple: Crash <strong>2.36×</strong> à <strong>19:50:04</strong>
-                  <br />→ Mise suggérée à <strong>19:52:40</strong> pour viser 3×+
+                <div className="text-xs rounded-lg p-3" style={{ background:"hsla(265,60%,50%,0.08)", border:"1px solid hsla(265,60%,50%,0.2)", color:"hsl(265,50%,70%)" }}>
+                  Exemple: Crash <strong>2.36×</strong> à <strong>19:50:04</strong><br/>→ Mise suggérée à <strong>19:52:40</strong> pour viser 3×+
                 </div>
               </div>
             )}
